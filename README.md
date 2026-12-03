@@ -15,15 +15,15 @@ Guangcheng Wang<sup>1</sup>, Xiaodong He<sup>1</sup>, Jifan Yang<sup>2</sup>, Ru
 ```text
 FSR-Net/
 ├── basicsr/
-│   ├── archs/fsrnet_arch.py      # Official FSRNet architecture (Stage-1 wavelet-SSM + Stage-2 refiner)
-│   ├── losses/fsr_loss.py        # Unified multi-domain frequency-spatial supervision loss
-│   ├── models/fsrnet_model.py    # Dataset-agnostic BasicSR model wrapper
-│   └── utils/dehaze_util.py      # Unified pairing, checkpoint extraction, and evaluation metrics
+│   ├── archs/fsrnet_arch.py     
+│   ├── losses/fsr_loss.py        
+│   ├── models/fsrnet_model.py    
+│   └── utils/dehaze_util.py      
 ├── scripts/
-│   └── verify_fsrnet.py          # Architecture, DWT/IWT roundtrip, deploy fusion & checkpoint check
-├── train.py                      # Unified dataset-agnostic training entry point
-├── inference.py                  # Unified inference & evaluation entry point (TTA / tiled / deploy)
-└── psnr_ssim.py                  # Standalone RGB / Y-channel / LPIPS evaluation script
+│   └── verify_fsrnet.py          
+├── train.py                    
+├── inference.py                  
+└── psnr_ssim.py                 
 ```
 
 ---
