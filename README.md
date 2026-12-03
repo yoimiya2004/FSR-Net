@@ -8,10 +8,6 @@ This is the official implementation of **FSR-Net: A Coarse-to-Fine Image Dehazin
 
 Guangcheng Wang<sup>1</sup>, Xiaodong He<sup>1</sup>, Jifan Yang<sup>2</sup>, Ruifeng Gao<sup>1</sup>, Member, IEEE, Yipo Huang<sup>3</sup>, and Hancheng Zhu<sup>4</sup>, Member, IEEE
 
-<sup>1</sup> School of Transportation and Civil Engineering, Nantong University, Nantong, China
-<sup>2</sup> China Mobile Jiutian Artificial Intelligence Technology (Beijing) Company Ltd., Beijing, China
-<sup>3</sup> School of Data Science and Artificial Intelligence, Chang'an University, Xi'an, China
-<sup>4</sup> School of Computer Science and Technology, China University of Mining and Technology, Xuzhou, China
 
 ---
 
