@@ -1,158 +1,162 @@
+"""Unified inference and evaluation script for FSR-Net."""
 import argparse
-import cv2
-import glob
-import os
-from tqdm import tqdm
+import json
+from pathlib import Path
 import time
+from typing import Optional, Tuple
+
+import numpy as np
+from PIL import Image
 import torch
-from yaml import load
+from tqdm import tqdm
 
-from basicsr.utils import img2tensor, tensor2img, imwrite
-from basicsr.archs.wavemamba_arch import WaveMamba
-from basicsr.utils.download_util import load_file_from_url
+from basicsr.archs.fsrnet_arch import FSRNet
+from basicsr.utils.dehaze_util import compute_metrics_u8, discover_pairs, extract_state_dict, load_rgb_uint8
 
-import torch
+try:
+    import lpips as _lpips_pkg
+except ImportError:
+    _lpips_pkg = None
 
-_ = torch.manual_seed(666)
-from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
-lpips = LearnedPerceptualImagePatchSimilarity(net_type='alex')
+def parse_wh(spec: str) -> Optional[Tuple[int, int]]:
+    if not spec:
+        return None
+    parts = spec.lower().replace('x', ',').split(',')
+    if len(parts) != 2:
+        raise ValueError(f'Expected W,H for --resize-to, got: {spec}')
+    return int(parts[0]), int(parts[1])
 
-from skimage.metrics import structural_similarity as ssim_
-from skimage.metrics import peak_signal_noise_ratio as psnr_
 
-# from comput_psnr_ssim import calculate_ssim as ssim_gray
-# from comput_psnr_ssim import calculate_psnr as psnr_gray
+@torch.no_grad()
+def forward_image(model: FSRNet, x: torch.Tensor, use_tta: bool = False,
+                  tile_size: int = 0, tile_overlap: int = 32) -> torch.Tensor:
+    def _run_once(inp: torch.Tensor) -> torch.Tensor:
+        if tile_size <= 0 or (inp.shape[-2] <= tile_size and inp.shape[-1] <= tile_size):
+            return model(inp)['output'].clamp(0.0, 1.0)
 
-import torch.nn.functional as F
+        _, c, h, w = inp.shape
+        stride = max(tile_size - tile_overlap, 16)
+        out_acc = inp.new_zeros((1, c, h, w))
+        weight_acc = inp.new_zeros((1, 1, h, w))
 
-def check_image_size(x,window_size=4):
-    _, _, h, w = x.size()
-    mod_pad_h = (window_size  - h % (window_size)) % (
-                window_size )
-    mod_pad_w = (window_size  - w % (window_size)) % (
-                window_size)
-    x = F.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')  # (left, right, top, bottom)
-    # print('F.pad(x, (0, mod_pad_w, 0, mod_pad_h)', x.size())
-    return x
+        ys = list(range(0, max(h - tile_size, 0) + 1, stride))
+        if not ys or ys[-1] + tile_size < h:
+            ys.append(max(h - tile_size, 0))
+        xs = list(range(0, max(w - tile_size, 0) + 1, stride))
+        if not xs or xs[-1] + tile_size < w:
+            xs.append(max(w - tile_size, 0))
 
-def print_network(model):
-    num_params = 0
-    for p in model.parameters():
-        num_params += p.numel()
-    print(model)
-    print("The number of parameters: {}".format(num_params))
-os.environ['CUDA_VISIBLE_DEVICES'] = '0'
+        for y0 in ys:
+            for x0 in xs:
+                y1 = min(y0 + tile_size, h)
+                x1 = min(x0 + tile_size, w)
+                tile_out = model(inp[..., y0:y1, x0:x1])['output'].clamp(0.0, 1.0)
+                out_acc[..., y0:y1, x0:x1] += tile_out
+                weight_acc[..., y0:y1, x0:x1] += 1.0
+        return out_acc / weight_acc.clamp_min(1.0)
+
+    out = _run_once(x)
+    if use_tta:
+        out_flip = torch.flip(_run_once(torch.flip(x, dims=(-1,))), dims=(-1,))
+        out = 0.5 * (out + out_flip)
+    return out
+
+
 def main():
-    """Inference demo for FeMaSR
-    """
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-i', '--input', type=str,
-                        default='',
-                        help='Input image or folder')
+    p = argparse.ArgumentParser(description='FSR-Net unified inference and evaluation')
+    p.add_argument('-i', '--input', type=Path, required=True, help='Hazy image file or folder')
+    p.add_argument('-g', '--gt', type=Path, default=None, help='Optional ground-truth image file or folder')
+    p.add_argument('-w', '--weight', type=Path, required=True, help='Path to model checkpoint (.pth)')
+    p.add_argument('-o', '--output', type=Path, default=Path('results/fsrnet'), help='Output directory')
+    p.add_argument('--pair-mode', type=str, default='auto', choices=['auto', 'exact', 'stem', 'role', 'prefix'])
+    p.add_argument('--resize-to', type=str, default='', help='Optional target W,H resolution')
+    p.add_argument('--tta', action='store_true', help='Enable horizontal-flip test-time augmentation')
+    p.add_argument('--deploy', action='store_true', help='Fuse RepConv3x3 branches for faster inference')
+    p.add_argument('--tile-size', type=int, default=0, help='Enable tiled inference for ultra-large images')
+    p.add_argument('--tile-overlap', type=int, default=32)
+    p.add_argument('--no-save', action='store_true', help='Skip saving restored images')
+    p.add_argument('--device', type=str, default='auto', choices=['auto', 'cuda', 'cpu'])
+    args = p.parse_args()
 
-    parser.add_argument('-g', '--gt', type=str,
-                        default='',
-                        help='groundtruth image')
-    parser.add_argument('-w', '--weight', type=str,
-                        default='',
-                        help='path for model weights')
+    device = torch.device('cuda' if (args.device == 'cuda' or (args.device == 'auto' and torch.cuda.is_available())) else 'cpu')
+    resize_wh = parse_wh(args.resize_to)
 
-    parser.add_argument('-o', '--output', type=str, default='', help='Output folder')
-    parser.add_argument('-s', '--out_scale', type=int, default=1, help='The final upsampling scale of the image')
-    parser.add_argument('--suffix', type=str, default='', help='Suffix of the restored image')
-    parser.add_argument('--max_size', type=int, default=4800,
-                        help='Max image size for whole image inference, otherwise use tiled_test')
-    args = parser.parse_args()
+    model = FSRNet().to(device)
+    ckpt = torch.load(args.weight, map_location='cpu', weights_only=False)
+    model.load_state_dict(extract_state_dict(ckpt), strict=True)
+    if args.deploy:
+        model.switch_to_deploy()
+    model.eval()
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-    enhance_weight_path = args.weight
-
-    EnhanceNet = WaveMamba(in_chn=3,
-                 wf=16,
-                 n_l_blocks=[1,2,2,4],
-                 ffn_scale=2.0).to(device)
-
-    EnhanceNet.load_state_dict(torch.load(enhance_weight_path)['params'], strict=True)
-    EnhanceNet.eval()
-    # print_network(EnhanceNet)
-
-    os.makedirs(args.output, exist_ok=True)
-
-    if os.path.isfile(args.input):
-        paths = [args.input]
+    if args.input.is_file():
+        pairs = [(args.input, args.gt)]
     else:
-        paths = sorted(glob.glob(os.path.join(args.input, '*')))
-    ssim_all = 0
-    psnr_all = 0
-    lpips_all = 0
-    num_img = 0
-    pbar = tqdm(total=len(paths), unit='image')
+        pairs = discover_pairs(args.input, args.gt, args.pair_mode)
 
-    t = 0.0
+    if not args.no_save:
+        args.output.mkdir(parents=True, exist_ok=True)
 
-    for idx, path in enumerate(paths):
-        img_name = os.path.basename(path)
-        pbar.set_description(f'Test {img_name}')
+    lpips_fn = None
+    if args.gt is not None and _lpips_pkg is not None:
+        lpips_fn = _lpips_pkg.LPIPS(net='alex', version='0.1').eval().to(device)
 
-        gt_path = args.gt
-        file_name = path.split('/')[-1].split('_')[0] + '.png'  # haze4k
-        # file_name = path.split('/')[-1]  # reside_6k
-        # file_name = path.split('/')[-1].replace('hazy', 'GT')
+    per_image = []
+    total_time = 0.0
 
-        gt_img = cv2.imread(os.path.join(gt_path, file_name), cv2.IMREAD_UNCHANGED)
+    for lq_path, gt_path in tqdm(pairs, unit='img'):
+        lq_u8 = load_rgb_uint8(lq_path, resize_wh)
+        x = (torch.from_numpy(lq_u8).permute(2, 0, 1).unsqueeze(0).to(device).float() / 255.0)
 
-        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-        img_tensor = img2tensor(img).to(device) / 255.
-        img_tensor = img_tensor.unsqueeze(0)
-        b, c, h, w = img_tensor.size()
-        print('b, c, h, w = img_tensor.size()', img_tensor.size())
-        img_tensor = check_image_size(img_tensor)
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        t0 = time.time()
+        out = forward_image(model, x, use_tta=args.tta, tile_size=args.tile_size, tile_overlap=args.tile_overlap)
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        elapsed = time.time() - t0
+        total_time += elapsed
 
-        with torch.no_grad():
-            tm = time.time()
-            output = EnhanceNet.restoration_network(img_tensor)
+        pred_u8 = (out[0].float().permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+        if not args.no_save:
+            Image.fromarray(pred_u8).save(args.output / lq_path.name)
 
-        output = output
-        output = output[:, :, :h, :w]
+        if gt_path is not None:
+            gt_u8 = load_rgb_uint8(gt_path, resize_wh)
+            m = compute_metrics_u8(pred_u8, gt_u8)
+            row = {'name': lq_path.name, 'time_s': elapsed, **m}
+            if lpips_fn is not None:
+                p_t = torch.from_numpy(pred_u8).permute(2, 0, 1).unsqueeze(0).to(device).float() / 127.5 - 1.0
+                g_t = torch.from_numpy(gt_u8).permute(2, 0, 1).unsqueeze(0).to(device).float() / 127.5 - 1.0
+                with torch.no_grad():
+                    row['lpips'] = float(lpips_fn(p_t, g_t).item())
+            per_image.append(row)
 
-        elapsed = time.time() - tm
-        t += elapsed
-        print(elapsed)
+    avg_ms = 1000.0 * total_time / max(len(pairs), 1)
+    print(f'Processed {len(pairs)} images on {device} | Avg latency: {avg_ms:.2f} ms/img')
 
-        output_img = tensor2img(output)
-        gray = True
-
-        # ssim = ssim_(output_img, gt_img, multichannel=True)
-        psnr = psnr_(output_img, gt_img)
-        # lpips_value = lpips(2 * torch.clip(img2tensor(output_img).unsqueeze(0) / 255.0, 0, 1) - 1,
-        #                     2 * img2tensor(gt_img).unsqueeze(0) / 255.0 - 1)
-        # ssim_all += ssim
-        psnr_all += psnr
-        # lpips_all += lpips_value
-        num_img += 1
-        print('num_img', num_img)
-        # print('ssim', ssim)
-        print('psnr', psnr)
-        # print('lpips_value', lpips_value)
-        save_path = os.path.join(args.output, f'{img_name}')
-        imwrite(output_img, save_path)
-
-        pbar.update(1)
-    pbar.close()
-    # print('avg_ssim:%f' % (ssim_all / num_img))
-    print('avg_psnr:%f' % (psnr_all / num_img))
-    # print('avg_lpips:%f' % (lpips_all / num_img))
-    print('avg_time:%f' % (t / num_img))
+    if per_image:
+        summary = {
+            'count': len(per_image),
+            'avg_latency_ms': avg_ms,
+            'psnr_rgb': float(np.mean([r['psnr_rgb'] for r in per_image])),
+            'ssim_rgb': float(np.mean([r['ssim_rgb'] for r in per_image])),
+            'psnr_y': float(np.mean([r['psnr_y'] for r in per_image])),
+            'ssim_y': float(np.mean([r['ssim_y'] for r in per_image])),
+        }
+        if 'lpips' in per_image[0]:
+            summary['lpips'] = float(np.mean([r['lpips'] for r in per_image]))
+        print(
+            f"RGB PSNR={summary['psnr_rgb']:.4f} SSIM={summary['ssim_rgb']:.4f} | "
+            f"Y PSNR={summary['psnr_y']:.4f} SSIM={summary['ssim_y']:.4f}"
+            + (f" | LPIPS={summary['lpips']:.5f}" if 'lpips' in summary else '')
+        )
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / 'metrics.json').write_text(
+            json.dumps({'summary': summary, 'per_image': per_image}, indent=2, ensure_ascii=False),
+            encoding='utf-8',
+        )
 
 
 if __name__ == '__main__':
     main()
-
-
-
-
-
-
-

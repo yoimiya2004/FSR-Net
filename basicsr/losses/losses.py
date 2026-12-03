@@ -9,7 +9,10 @@ from basicsr.utils.registry import LOSS_REGISTRY
 from .loss_util import weighted_loss
 import numpy as np
 
-import pyiqa
+try:
+    import pyiqa
+except ImportError:
+    pyiqa = None
 
 _reduction_modes = ['none', 'mean', 'sum']
 

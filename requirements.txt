@@ -1,6 +1,8 @@
 addict
+einops
 future
 lmdb
+lpips
 numpy
 opencv-python
 Pillow
@@ -8,10 +10,7 @@ pyyaml
 requests
 scikit-image
 scipy
-tb-nightly
+tensorboard
+torchmetrics
 tqdm
 yapf
-pyiqa
-causal_conv1d
-mamba_ssm
-torchmetrics
