@@ -1,12 +1,21 @@
 # FSR-Net: A Coarse-to-Fine Image Dehazing Network with Frequency-Spatial Refinement
 
-This is the official implementation of **FSR-Net: A Coarse-to-Fine Image Dehazing Network with Frequency-Spatial Refinement**.
+[![IEEE OJID](https://img.shields.io/badge/IEEE%20OJID-Early%20Access%20(2026)-00629B.svg)](https://ieeexplore.ieee.org/document/11802962)
+[![DOI](https://img.shields.io/badge/DOI-10.1109%2FOJID.2026.3754676-blue.svg)](https://doi.org/10.1109/OJID.2026.3754676)
+[![License: CC BY 4.0](https://img.shields.io/badge/Open%20Access-CC%20BY%204.0-brightgreen.svg)](https://creativecommons.org/licenses/by/4.0/)
+
+This is the official implementation of **FSR-Net: A Coarse-to-Fine Image Dehazing Network with Frequency-Spatial Refinement**, published in *IEEE Open Journal on Immersive Displays* (Early Access), pp. 1–13, Nov. 2026 ([IEEE Xplore](https://ieeexplore.ieee.org/document/11802962) | [DOI](https://doi.org/10.1109/OJID.2026.3754676)).
 
 Guangcheng Wang<sup>1</sup>, Xiaodong He<sup>1</sup>, Jifan Yang<sup>2</sup>, Ruifeng Gao<sup>1</sup>, Member, IEEE, Yipo Huang<sup>3</sup>, and Hancheng Zhu<sup>4</sup>, Member, IEEE
 
+<sup>1</sup> School of Transportation and Civil Engineering, Nantong University, Nantong, China
+<sup>2</sup> China Mobile Jiutian Artificial Intelligence Technology (Beijing) Company Ltd., Beijing, China
+<sup>3</sup> School of Data Science and Artificial Intelligence, Chang'an University, Xi'an, China
+<sup>4</sup> School of Computer Science and Technology, China University of Mining and Technology, Xuzhou, China
+
 ---
 
-> **Abstract:** *State space models (SSMs), especially Mamba, have shown strong potential in image restoration due to their linear complexity and long-range modeling capability. However, haze degradation exhibits different characteristics across frequency and spatial domains: large-scale veiling effects mainly lie in low-frequency components, while residual detail degradation after reconstruction is spatially non-uniform. To address this, we propose FSR-Net, a two-stage dual-domain frequency-spatial dehazing network. In the first stage, an orthonormal Haar discrete wavelet decomposition guides a multi-scale U-Net combining decoupled axial selective state-space scans (AxialSS2D), spectral FFT gating, selective-kernel skip fusion (SKFusion), and multiplicative high-frequency subband refinement. In the second stage, a lightweight feature-coupled spatial refiner with re-parameterized convolutions (RepConv3x3) and physical soft reconstruction refines fine textures and global illumination consistency. Extensive experiments on synthetic and real-world benchmarks demonstrate that FSR-Net (~5.85M parameters, 17.36 GFLOPs at 256×256) achieves strong dehazing quality with high efficiency.*
+> **Abstract:** *Images captured under hazy conditions suffer from severe contrast degradation, detail blurring, color distortion, and visibility loss, which not only significantly impair high-level vision tasks but also degrade the visual quality and perceptual experience in immersive display applications such as interactive displays, virtual and augmented reality, and 3D content. As immersive display systems increasingly require high-definition, form-factor-independent, and reliable visual information, image dehazing becomes a critical enabling technology for stable and trustworthy perception in such display environments. To this aim, this paper proposes FSR-Net, a novel two-stage dehazing framework that leverages coarse frequency-domain restoration as a strong prior to guide subsequent spatial-domain fine refinement. Specifically, a frequency-domain coarse restoration module is designed to suppress large-scale haze, in which a lightweight direction-alternating Mamba block adopts alternating bidirectional scanning to reduce directional redundancy and introduces local channel interaction to compensate for the limited local modeling of standard Mamba. The coarse restored result is then fed into a spatial-domain fine restoration module, where an asymmetric dual-branch network with a learnable spatial fusion mask adaptively combines local details and global context under the guidance of the frequency prior. Extensive experiments on synthetic and real-world datasets show that FSR-Net achieves a favorable balance between restoration quality and computational efficiency, demonstrating its potential to provide high-quality visual content for immersive display and related vision applications.*
 
 ---
 
@@ -123,6 +132,25 @@ Optional flags:
 ## Pretrained Results & Weights
 
 FSR-Net weights and evaluation results are available via [Baidu Netdisk: FSR-Net_Results](https://pan.baidu.com/s/1EKZZ_ZpodAxar64uG6TTJg?pwd=iw5y) (extraction code: `iw5y`).
+
+---
+
+## Citation
+
+If you find this work helpful in your research, please consider citing our paper:
+
+```bibtex
+@ARTICLE{11802962,
+  author={Wang, Guangcheng and He, Xiaodong and Yang, Jifan and Gao, Ruifeng and Huang, Yipo and Zhu, Hancheng},
+  journal={IEEE Open Journal on Immersive Displays}, 
+  title={FSR-Net: A Coarse-to-Fine Image Dehazing Network with Frequency-Spatial Refinement}, 
+  year={2026},
+  volume={},
+  number={},
+  pages={1-13},
+  keywords={Modeling;Image dehazing;Frequency;PSNR;Modules (abstract algebra);Conferences;Educational institutions;Color;Computers;Visualization;Image enhancement;immersive displays;frequency-domain restoration;spatial-domain refinement;direction-alternating Mamba;two-stage framework},
+  doi={10.1109/OJID.2026.3754676}}
+```
 
 ---
 
