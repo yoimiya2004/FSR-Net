@@ -1,11 +1,14 @@
-"""FSR-Net: Lightweight Dual-Domain Wavelet-SSM Dehazing Network."""
+"""FSR-Net: Coarse-to-Fine Image Dehazing Network with Frequency-Spatial Refinement."""
 import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
 
-from basicsr.utils.registry import ARCH_REGISTRY
+try:
+    from basicsr.utils.registry import ARCH_REGISTRY
+except Exception:
+    ARCH_REGISTRY = None
 
 selective_scan_fn = None
 if torch.cuda.is_available():
@@ -37,7 +40,6 @@ def haar_iwt(x: torch.Tensor) -> torch.Tensor:
     x10 = (ll - hl + lh - hh) * 0.5
     x01 = (ll + hl - lh - hh) * 0.5
     x11 = (ll + hl + lh + hh) * 0.5
-    # PixelShuffle expects subpixel order (0,0), (0,1), (1,0), (1,1) per channel.
     packed = torch.stack((x00, x01, x10, x11), dim=2).reshape(b, c4, h, w)
     return F.pixel_shuffle(packed, 2)
 
@@ -53,30 +55,6 @@ class LayerNorm2d(nn.Module):
         mean = x.mean(dim=1, keepdim=True)
         var = (x - mean).pow(2).mean(dim=1, keepdim=True)
         return (x - mean) * torch.rsqrt(var + self.eps) * self.weight + self.bias
-
-
-class RescaleNorm2d(nn.Module):
-    """Spatial normalization that preserves and adaptively restores per-channel (mu, sigma)."""
-
-    def __init__(self, channels: int, eps: float = 1e-5):
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(1, channels, 1, 1))
-        self.bias = nn.Parameter(torch.zeros(1, channels, 1, 1))
-        self.rescale = nn.Conv2d(channels * 2, channels * 2, kernel_size=1, bias=True)
-        nn.init.zeros_(self.rescale.weight)
-        nn.init.zeros_(self.rescale.bias)
-
-    def normalize(self, x: torch.Tensor):
-        mu = x.mean(dim=(2, 3), keepdim=True)
-        var = (x - mu).pow(2).mean(dim=(2, 3), keepdim=True)
-        sigma = torch.sqrt(var + self.eps)
-        x_norm = ((x - mu) / sigma) * self.weight + self.bias
-        return x_norm, torch.cat((mu, sigma), dim=1)
-
-    def restore(self, y: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
-        d_gamma, d_beta = self.rescale(stats).chunk(2, dim=1)
-        return y * (1.0 + d_gamma) + d_beta
 
 
 class SimpleGate(nn.Module):
@@ -134,7 +112,7 @@ class RepConv3x3(nn.Module):
 
 
 class SKFusion(nn.Module):
-    """Selective Kernel skip-connection fusion to suppress residual haze leakage."""
+    """Selective Kernel skip-connection fusion."""
 
     def __init__(self, channels: int, reduction: int = 4):
         super().__init__()
@@ -153,8 +131,6 @@ class SKFusion(nn.Module):
 
 
 class WaveletDown(nn.Module):
-    """BN-free Haar wavelet downsampler."""
-
     def __init__(self, in_c: int, out_c: int):
         super().__init__()
         self.proj = nn.Sequential(
@@ -175,15 +151,20 @@ class PixelShuffleUp(nn.Module):
         return F.pixel_shuffle(self.proj(x), 2)
 
 
-class NAFBlock(nn.Module):
-    """Lightweight local+channel block with RescaleNorm2d and optional RepConv."""
+class MultiScaleNAFBlock(nn.Module):
+    """LayerNorm2d NAFBlock with parallel 3x3 + 5x5 depthwise branches for multi-scale detail."""
 
-    def __init__(self, c: int, dw_expand: int = 2, ffn_expand: int = 2, use_rep: bool = False):
+    def __init__(self, c: int, dw_expand: int = 2, ffn_expand: int = 2,
+                 use_rep: bool = False, multiscale_dw: bool = True):
         super().__init__()
         dw_c = c * dw_expand
-        self.norm1 = RescaleNorm2d(c)
+        self.norm1 = LayerNorm2d(c)
         self.conv1 = nn.Conv2d(c, dw_c, kernel_size=1, bias=True)
         self.conv2 = nn.Conv2d(dw_c, dw_c, kernel_size=3, padding=1, groups=dw_c, bias=True)
+        self.conv2_wide = (
+            nn.Conv2d(dw_c, dw_c, kernel_size=5, padding=2, groups=dw_c, bias=True)
+            if multiscale_dw else None
+        )
         self.sg = SimpleGate()
         self.sca = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
@@ -201,15 +182,16 @@ class NAFBlock(nn.Module):
         self.gamma = nn.Parameter(torch.zeros(1, c, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y, stats = self.norm1.normalize(x)
-        y = self.conv1(y)
-        y = self.conv2(y)
+        y = self.conv1(self.norm1(x))
+        if self.conv2_wide is not None:
+            y = self.conv2(y) + self.conv2_wide(y)
+        else:
+            y = self.conv2(y)
         y = self.sg(y)
         y = y * self.sca(y)
         y = self.conv3(y)
         if self.rep is not None:
             y = self.rep(y)
-        y = self.norm1.restore(y, stats)
         x = x + y * self.beta
 
         y = self.conv4(self.norm2(x))
@@ -219,10 +201,9 @@ class NAFBlock(nn.Module):
 
 
 class AxialSS2D(nn.Module):
-    """Decoupled row/column bidirectional selective scan."""
+    """Resolution-invariant decoupled row/col bidirectional selective scan (native scale=1.0)."""
 
-    def __init__(self, d_model: int, d_state: int = 16, expand: float = 2.0,
-                 axis: str = 'horizontal', ref_len: int = 64, use_len_scale: bool = False):
+    def __init__(self, d_model: int, d_state: int = 16, expand: float = 2.0, axis: str = 'horizontal'):
         super().__init__()
         if axis not in ('horizontal', 'vertical'):
             raise ValueError(f'Unsupported axis: {axis}')
@@ -232,9 +213,6 @@ class AxialSS2D(nn.Module):
         self.d_inner = int(round(d_model * expand))
         self.dt_rank = max(math.ceil(d_model / 16), 1)
         self.axis = axis
-        self.ref_len = ref_len
-        self.use_len_scale = use_len_scale
-        self.num_directions = 2
 
         self.in_proj = nn.Conv2d(d_model, self.d_inner * 2, kernel_size=1, bias=False)
         self.dwconv = nn.Conv2d(self.d_inner, self.d_inner, kernel_size=3, padding=1,
@@ -262,11 +240,8 @@ class AxialSS2D(nn.Module):
         self.out_proj = nn.Conv2d(self.d_inner, d_model, kernel_size=1, bias=False)
 
     def _scan_ref(self, u, dt, A, B, C, D):
-        # Fallback pure-PyTorch scan when mamba_ssm CUDA extension is unavailable.
         b, kd, l = u.shape
-        k = 2
-        d = self.d_inner
-        n = self.d_state
+        k, d, n = 2, self.d_inner, self.d_state
         u_ = u.view(b, k, d, l)
         dt_ = dt.view(b, k, d, l)
         A_ = A.view(k, d, n)
@@ -292,17 +267,14 @@ class AxialSS2D(nn.Module):
             seq = v.permute(0, 3, 1, 2).contiguous().reshape(b * w, self.d_inner, h)
             b_eff, seq_len = b * w, h
 
-        xs = torch.stack((seq, torch.flip(seq, dims=(-1,))), dim=1)  # (b_eff, 2, D, L)
+        xs = torch.stack((seq, torch.flip(seq, dims=(-1,))), dim=1)
         x_dbl = torch.einsum('b k d l, k c d -> b k c l', xs, self.x_proj_weight)
         dts, Bs, Cs = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=2)
         dts = torch.einsum('b k r l, k d r -> b k d l', dts, self.dt_projs_weight)
 
         with torch.amp.autocast('cuda', enabled=False):
             u_f = xs.float().reshape(b_eff, 2 * self.d_inner, seq_len)
-            dt_raw = dts.float().reshape(b_eff, 2 * self.d_inner, seq_len) + self.dt_projs_bias.float().view(1, -1, 1)
-            dt_f = F.softplus(dt_raw)
-            if self.use_len_scale:
-                dt_f = dt_f * (float(self.ref_len) / float(max(seq_len, 1)))
+            dt_f = F.softplus(dts.float().reshape(b_eff, 2 * self.d_inner, seq_len) + self.dt_projs_bias.float().view(1, -1, 1))
             As = -torch.exp(self.A_logs.float()).view(2 * self.d_inner, self.d_state)
             Bs_f = Bs.float().contiguous()
             Cs_f = Cs.float().contiguous()
@@ -330,8 +302,6 @@ class AxialSS2D(nn.Module):
 
 
 class SpectralFFTBlock(nn.Module):
-    """Resolution-invariant 2D FFT spectral gate at bottleneck for global DC & low-freq dehazing."""
-
     def __init__(self, channels: int):
         super().__init__()
         self.net = nn.Sequential(
@@ -356,8 +326,6 @@ class SpectralFFTBlock(nn.Module):
 
 
 class LocalChannelFFN(nn.Module):
-    """Local spatial + shuffled group channel interaction feed-forward network."""
-
     def __init__(self, dim: int, expand: float = 2.0, channel_groups: int = 4):
         super().__init__()
         hidden = max(int(dim * expand / 2), 1)
@@ -383,12 +351,13 @@ class LocalChannelFFN(nn.Module):
 
 
 class DualDomainSSMBlock(nn.Module):
-    def __init__(self, dim: int, axis: str, ref_len: int, d_state: int = 16,
-                 expand: float = 2.0, use_fft: bool = False, use_len_scale: bool = False):
+    """LayerNorm2d dual-domain SSM + optional 2D FFT block."""
+
+    def __init__(self, dim: int, axis: str, d_state: int = 16,
+                 expand: float = 2.0, use_fft: bool = False):
         super().__init__()
-        self.norm1 = RescaleNorm2d(dim)
-        self.ssm = AxialSS2D(dim, d_state=d_state, expand=expand, axis=axis,
-                             ref_len=ref_len, use_len_scale=use_len_scale)
+        self.norm1 = LayerNorm2d(dim)
+        self.ssm = AxialSS2D(dim, d_state=d_state, expand=expand, axis=axis)
         self.fft = SpectralFFTBlock(dim) if use_fft else None
         self.skip1 = nn.Parameter(torch.ones(1, dim, 1, 1))
 
@@ -397,53 +366,45 @@ class DualDomainSSMBlock(nn.Module):
         self.skip2 = nn.Parameter(torch.ones(1, dim, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        z, stats = self.norm1.normalize(x)
+        z = self.norm1(x)
         y = self.ssm(z)
         if self.fft is not None:
             y = y + self.fft(z)
-        y = self.norm1.restore(y, stats)
         x = x * self.skip1 + y
         return x * self.skip2 + self.ffn(self.norm2(x))
 
 
-class Stage1DualDomainUNet(nn.Module):
-    """3-level wavelet U-Net (down to 1/16) with RescaleNorm, AxialSS2D, FFT, SKFusion, and HF gain."""
+class Stage1WaveletSSM(nn.Module):
+    """Coarse wavelet U-Net (1/2 -> 1/16) with LayerNorm2d and multi-scale frequency priors."""
 
-    def __init__(self, in_chn: int = 3, dims=(40, 80, 128, 176),
-                 enc_blocks=(2, 2, 4), mid_blocks: int = 4, dec_blocks=(4, 2, 2),
-                 d_state: int = 16, expand: float = 2.0, use_len_scale: bool = False):
+    def __init__(self, in_chn: int = 3, dims=(32, 64, 104, 144),
+                 enc_blocks=(2, 2, 3), mid_blocks: int = 4, dec_blocks=(3, 2, 2),
+                 d_state: int = 16, expand: float = 2.0):
         super().__init__()
         c0, c1, c2, c3 = dims
         self.dims = dims
         self.stem = nn.Conv2d(in_chn, c0, kernel_size=3, padding=1, bias=True)
 
-        # Level 0 (1/2): fast multi-scale NAFBlocks
-        self.enc0 = nn.Sequential(*[NAFBlock(c0) for _ in range(enc_blocks[0])])
+        self.enc0 = nn.Sequential(*[MultiScaleNAFBlock(c0, multiscale_dw=False) for _ in range(enc_blocks[0])])
         self.down1 = WaveletDown(c0, c1)
 
-        # Level 1 (1/4): AxialSS2D H/V
         self.enc1 = nn.Sequential(*[
             DualDomainSSMBlock(c1, axis=('horizontal' if i % 2 == 0 else 'vertical'),
-                               ref_len=64, d_state=d_state, expand=expand,
-                               use_fft=False, use_len_scale=use_len_scale)
+                               d_state=d_state, expand=expand, use_fft=False)
             for i in range(enc_blocks[1])
         ])
         self.down2 = WaveletDown(c1, c2)
 
-        # Level 2 (1/8): AxialSS2D H/V
         self.enc2 = nn.Sequential(*[
             DualDomainSSMBlock(c2, axis=('horizontal' if i % 2 == 0 else 'vertical'),
-                               ref_len=32, d_state=d_state, expand=expand,
-                               use_fft=False, use_len_scale=use_len_scale)
+                               d_state=d_state, expand=expand, use_fft=False)
             for i in range(enc_blocks[2])
         ])
         self.down3 = WaveletDown(c2, c3)
 
-        # Level 3 (1/16): Bottleneck AxialSS2D + 2D FFT
         self.bottleneck = nn.Sequential(*[
             DualDomainSSMBlock(c3, axis=('horizontal' if i % 2 == 0 else 'vertical'),
-                               ref_len=16, d_state=d_state, expand=expand,
-                               use_fft=True, use_len_scale=use_len_scale)
+                               d_state=d_state, expand=expand, use_fft=True)
             for i in range(mid_blocks)
         ])
 
@@ -451,8 +412,7 @@ class Stage1DualDomainUNet(nn.Module):
         self.fuse2 = SKFusion(c2)
         self.dec2 = nn.Sequential(*[
             DualDomainSSMBlock(c2, axis=('horizontal' if i % 2 == 0 else 'vertical'),
-                               ref_len=32, d_state=d_state, expand=expand,
-                               use_fft=False, use_len_scale=use_len_scale)
+                               d_state=d_state, expand=expand, use_fft=False)
             for i in range(dec_blocks[0])
         ])
 
@@ -460,17 +420,15 @@ class Stage1DualDomainUNet(nn.Module):
         self.fuse1 = SKFusion(c1)
         self.dec1 = nn.Sequential(*[
             DualDomainSSMBlock(c1, axis=('horizontal' if i % 2 == 0 else 'vertical'),
-                               ref_len=64, d_state=d_state, expand=expand,
-                               use_fft=False, use_len_scale=use_len_scale)
+                               d_state=d_state, expand=expand, use_fft=False)
             for i in range(dec_blocks[1])
         ])
 
         self.up1 = PixelShuffleUp(c1, c0)
         self.fuse0 = SKFusion(c0)
-        self.dec0 = nn.Sequential(*[NAFBlock(c0) for _ in range(dec_blocks[2])])
+        self.dec0 = nn.Sequential(*[MultiScaleNAFBlock(c0, multiscale_dw=False) for _ in range(dec_blocks[2])])
 
         self.ll_head = nn.Conv2d(c0, in_chn, kernel_size=3, padding=1, bias=True)
-        # Compensate multiplicative haze attenuation t*J_HF on high-frequency subbands
         self.hf_head = nn.Sequential(
             nn.Conv2d(c0 + in_chn * 3, c0, kernel_size=3, padding=1, bias=True),
             nn.GELU(),
@@ -478,8 +436,6 @@ class Stage1DualDomainUNet(nn.Module):
         )
         nn.init.zeros_(self.hf_head[-1].weight)
         nn.init.zeros_(self.hf_head[-1].bias)
-
-        # Training-only 1/4-scale low-frequency auxiliary supervision head (omitted at eval)
         self.aux_q_head = nn.Conv2d(c1, in_chn, kernel_size=1, bias=True)
 
     def forward(self, x: torch.Tensor):
@@ -500,82 +456,103 @@ class Stage1DualDomainUNet(nn.Module):
         x_hf_hat = (1.0 + torch.tanh(hf_gain)) * x_hf + hf_res
         x_stage1 = haar_iwt(torch.cat((output_ll, x_hf_hat), dim=1))
 
-        global_ctx = b3.mean(dim=(2, 3), keepdim=True)
         aux_q = self.aux_q_head(d1) + F.avg_pool2d(x, kernel_size=4, stride=4) if self.training else None
-        return output_ll, x_stage1, d0, global_ctx, aux_q
+        return output_ll, x_stage1, d0, d1, aux_q
 
 
-class Stage2FeatureRefiner(nn.Module):
-    """Feature-coupled full-resolution spatial refiner with physical soft reconstruction."""
+class Stage2MultiScaleRefiner(nn.Module):
+    """Full-resolution 4-scale spatial-spectral refiner (1/1 -> 1/8) with LayerNorm2d."""
 
-    def __init__(self, in_chn: int = 3, s1_c0: int = 40, s1_ctx: int = 176,
-                 c1: int = 40, c2: int = 80, enc_n: int = 3, mid_n: int = 5, dec_n: int = 3):
+    def __init__(self, in_chn: int = 3, s1_c0: int = 32, s1_c1: int = 64,
+                 dims=(40, 80, 128, 176),
+                 enc_blocks=(3, 3, 3), mid_blocks: int = 4, dec_blocks=(3, 3, 3),
+                 d_state: int = 16, expand: float = 2.0):
         super().__init__()
-        self.stem = RepConv3x3(in_chn * 2 + s1_c0, c1)
-        self.enc1 = nn.Sequential(*[NAFBlock(c1, use_rep=(i == 0)) for i in range(enc_n)])
-        self.down = nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=True)
-        self.s1_proj = nn.Conv2d(s1_c0, c2, kernel_size=1, bias=True)
-        self.fuse_s1 = SKFusion(c2)
-        self.mid = nn.Sequential(*[NAFBlock(c2) for _ in range(mid_n)])
-        self.up = PixelShuffleUp(c2, c1)
-        self.fuse1 = SKFusion(c1)
-        self.dec1 = nn.Sequential(*[NAFBlock(c1, use_rep=(i == dec_n - 1)) for i in range(dec_n)])
+        c0, c1, c2, c3 = dims
 
-        # Global exposure & color FiLM modulation from Stage-1 1/16 context
-        self.film = nn.Sequential(
-            nn.Conv2d(s1_ctx, c1, kernel_size=1, bias=True),
-            nn.GELU(),
-            nn.Conv2d(c1, c1 * 2, kernel_size=1, bias=True),
-        )
-        nn.init.zeros_(self.film[-1].weight)
-        nn.init.zeros_(self.film[-1].bias)
+        # Level 0 (1/1 full resolution)
+        self.stem = RepConv3x3(in_chn * 2 + s1_c0, c0)
+        self.enc0 = nn.Sequential(*[MultiScaleNAFBlock(c0, use_rep=(i == 0), multiscale_dw=True) for i in range(enc_blocks[0])])
+        self.down1 = nn.Conv2d(c0, c1, kernel_size=3, stride=2, padding=1, bias=True)
+
+        # Level 1 (1/2 resolution) coupled with Stage 1 d0
+        self.s1_proj0 = nn.Conv2d(s1_c0, c1, kernel_size=1, bias=True)
+        self.fuse_s1_0 = SKFusion(c1)
+        self.enc1 = nn.Sequential(*[MultiScaleNAFBlock(c1, multiscale_dw=True) for _ in range(enc_blocks[1])])
+        self.down2 = nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=True)
+
+        # Level 2 (1/4 resolution) coupled with Stage 1 d1
+        self.s1_proj1 = nn.Conv2d(s1_c1, c2, kernel_size=1, bias=True)
+        self.fuse_s1_1 = SKFusion(c2)
+        self.enc2 = nn.Sequential(*[MultiScaleNAFBlock(c2, multiscale_dw=True) for _ in range(enc_blocks[2])])
+        self.down3 = nn.Conv2d(c2, c3, kernel_size=3, stride=2, padding=1, bias=True)
+
+        # Level 3 (1/8 Bottleneck): Dual-domain SSM + 2D FFT
+        self.bottleneck = nn.Sequential(*[
+            DualDomainSSMBlock(c3, axis=('horizontal' if i % 2 == 0 else 'vertical'),
+                               d_state=d_state, expand=expand, use_fft=True)
+            for i in range(mid_blocks)
+        ])
+
+        self.up3 = PixelShuffleUp(c3, c2)
+        self.fuse2 = SKFusion(c2)
+        self.dec2 = nn.Sequential(*[MultiScaleNAFBlock(c2, multiscale_dw=True) for _ in range(dec_blocks[0])])
+
+        self.up2 = PixelShuffleUp(c2, c1)
+        self.fuse1 = SKFusion(c1)
+        self.dec1 = nn.Sequential(*[MultiScaleNAFBlock(c1, multiscale_dw=True) for _ in range(dec_blocks[1])])
+
+        self.up1 = PixelShuffleUp(c1, c0)
+        self.fuse0 = SKFusion(c0)
+        self.dec0 = nn.Sequential(*[MultiScaleNAFBlock(c0, use_rep=(i == dec_blocks[2] - 1), multiscale_dw=True) for i in range(dec_blocks[2])])
 
         # Physical soft reconstruction: output = x_stage1 + K * x_hazy + B
-        self.phys_head = nn.Conv2d(c1, in_chn * 2, kernel_size=3, padding=1, bias=True)
+        self.phys_head = nn.Conv2d(c0, in_chn * 2, kernel_size=3, padding=1, bias=True)
         nn.init.zeros_(self.phys_head.weight)
         nn.init.zeros_(self.phys_head.bias)
 
     def forward(self, x_hazy: torch.Tensor, x_stage1: torch.Tensor,
-                s1_d0: torch.Tensor, global_ctx: torch.Tensor) -> torch.Tensor:
-        s1_up = F.interpolate(s1_d0, size=x_hazy.shape[-2:], mode='bilinear', align_corners=False)
-        f1 = self.enc1(self.stem(torch.cat((x_stage1, x_hazy, s1_up), dim=1)))
-        f2_in = self.fuse_s1(self.down(f1), self.s1_proj(s1_d0))
-        f2 = self.mid(f2_in)
-        out_f = self.dec1(self.fuse1(self.up(f2), f1))
+                s1_d0: torch.Tensor, s1_d1: torch.Tensor) -> torch.Tensor:
+        s1_d0_up = F.interpolate(s1_d0, size=x_hazy.shape[-2:], mode='bilinear', align_corners=False)
 
-        d_gamma, d_beta = self.film(global_ctx).chunk(2, dim=1)
-        out_f = out_f * (1.0 + d_gamma) + d_beta
+        e0 = self.enc0(self.stem(torch.cat((x_stage1, x_hazy, s1_d0_up), dim=1)))
+        e1 = self.enc1(self.fuse_s1_0(self.down1(e0), self.s1_proj0(s1_d0)))
+        e2 = self.enc2(self.fuse_s1_1(self.down2(e1), self.s1_proj1(s1_d1)))
+        b3 = self.bottleneck(self.down3(e2))
 
-        k, b = self.phys_head(out_f).chunk(2, dim=1)
+        d2 = self.dec2(self.fuse2(self.up3(b3), e2))
+        d1 = self.dec1(self.fuse1(self.up2(d2), e1))
+        d0 = self.dec0(self.fuse0(self.up1(d1), e0))
+
+        k, b = self.phys_head(d0).chunk(2, dim=1)
         return x_stage1 + k * x_hazy + b
 
 
-@ARCH_REGISTRY.register()
 class FSRNet(nn.Module):
-    """Frequency-Spatial Dual-Domain Dehazing Network (~5.85M params)."""
+    """Frequency-Spatial Dual-Domain Dehazing Network (~6.13M params)."""
 
     def __init__(self, in_chn: int = 3,
-                 s1_dims=(40, 80, 128, 176),
-                 s1_enc_blocks=(2, 2, 4),
+                 s1_dims=(32, 64, 104, 144),
+                 s1_enc_blocks=(2, 2, 3),
                  s1_mid_blocks: int = 4,
-                 s1_dec_blocks=(4, 2, 2),
-                 s2_c1: int = 40,
-                 s2_c2: int = 80,
-                 s2_enc: int = 3,
-                 s2_mid: int = 5,
-                 s2_dec: int = 3,
+                 s1_dec_blocks=(3, 2, 2),
+                 s2_dims=(40, 80, 128, 176),
+                 s2_enc_blocks=(3, 3, 3),
+                 s2_mid_blocks: int = 4,
+                 s2_dec_blocks=(3, 3, 3),
                  d_state: int = 16,
-                 expand: float = 2.0,
-                 use_len_scale: bool = False):
+                 expand: float = 2.0):
         super().__init__()
-        self.stage1 = Stage1DualDomainUNet(
+        self.stage1 = Stage1WaveletSSM(
             in_chn=in_chn, dims=s1_dims, enc_blocks=s1_enc_blocks,
             mid_blocks=s1_mid_blocks, dec_blocks=s1_dec_blocks,
-            d_state=d_state, expand=expand, use_len_scale=use_len_scale,
+            d_state=d_state, expand=expand,
         )
-        self.stage2 = Stage2FeatureRefiner(
-            in_chn=in_chn, s1_c0=s1_dims[0], s1_ctx=s1_dims[-1],
-            c1=s2_c1, c2=s2_c2, enc_n=s2_enc, mid_n=s2_mid, dec_n=s2_dec,
+        self.stage2 = Stage2MultiScaleRefiner(
+            in_chn=in_chn, s1_c0=s1_dims[0], s1_c1=s1_dims[1],
+            dims=s2_dims, enc_blocks=s2_enc_blocks,
+            mid_blocks=s2_mid_blocks, dec_blocks=s2_dec_blocks,
+            d_state=d_state, expand=expand,
         )
 
     def switch_to_deploy(self):
@@ -587,13 +564,10 @@ class FSRNet(nn.Module):
         _, _, h, w = x.shape
         pad_h = (-h) % 16
         pad_w = (-w) % 16
-        if pad_h or pad_w:
-            x_in = F.pad(x, (0, pad_w, 0, pad_h), mode='reflect')
-        else:
-            x_in = x
+        x_in = F.pad(x, (0, pad_w, 0, pad_h), mode='reflect') if (pad_h or pad_w) else x
 
-        output_ll, x_stage1, s1_d0, global_ctx, aux_q = self.stage1(x_in)
-        output = self.stage2(x_in, x_stage1, s1_d0, global_ctx)
+        output_ll, x_stage1, s1_d0, s1_d1, aux_q = self.stage1(x_in)
+        output = self.stage2(x_in, x_stage1, s1_d0, s1_d1)
 
         if pad_h or pad_w:
             output = output[..., :h, :w]
@@ -605,3 +579,7 @@ class FSRNet(nn.Module):
             'output_ll': output_ll,
             'aux_q': aux_q,
         }
+
+
+if ARCH_REGISTRY is not None:
+    ARCH_REGISTRY.register()(FSRNet)

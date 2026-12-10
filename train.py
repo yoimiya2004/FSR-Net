@@ -22,25 +22,25 @@ PRESETS: Dict[str, dict] = {
     'custom': {},
     'reside6k': {
         'crop_size': '256x256',
-        'total_steps': 300000,
+        'total_steps': 150000,
         'batch_size': 16,
         'micro_batch': 8,
-        'lr': 3e-4,
+        'lr': 4e-4,
         'min_lr': 1e-6,
         'warmup_steps': 2000,
-        'mixup_prob': 0.25,
+        'mixup_prob': 0.0,
     },
     'haze4k': {
         'crop_size': '256x256',
-        'polish_start_step': 170000,
+        'polish_start_step': 135000,
         'polish_crop_sizes': '400x400,480x640',
-        'total_steps': 200000,
+        'total_steps': 150000,
         'batch_size': 16,
-        'micro_batch': 4,
-        'lr': 3e-4,
+        'micro_batch': 8,
+        'lr': 4e-4,
         'min_lr': 1e-6,
         'warmup_steps': 2000,
-        'mixup_prob': 0.20,
+        'mixup_prob': 0.0,
     },
     'ohaze': {
         'crop_size': '384x384',
@@ -239,18 +239,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--lr', type=float, default=None)
     p.add_argument('--min-lr', type=float, default=None)
     p.add_argument('--warmup-steps', type=int, default=None)
-    p.add_argument('--weight-decay', type=float, default=1e-4)
+    p.add_argument('--weight-decay', type=float, default=1e-3)
     p.add_argument('--ema-decay', type=float, default=0.999)
     p.add_argument('--grad-clip', type=float, default=1.0)
     p.add_argument('--mixup-prob', type=float, default=None)
     p.add_argument('--amp', type=str, default='bf16', choices=['bf16', 'fp16', 'none'])
 
     p.add_argument('--l1-weight', type=float, default=1.0)
-    p.add_argument('--log-mse-weight', type=float, default=0.01)
-    p.add_argument('--ssim-weight', type=float, default=0.10)
-    p.add_argument('--fft-weight', type=float, default=0.08)
+    p.add_argument('--log-mse-weight', type=float, default=0.0)
+    p.add_argument('--ssim-weight', type=float, default=0.25)
+    p.add_argument('--fft-weight', type=float, default=0.10)
     p.add_argument('--stage1-weight', type=float, default=0.20)
-    p.add_argument('--stage1-fft-weight', type=float, default=0.04)
+    p.add_argument('--stage1-fft-weight', type=float, default=0.01)
     p.add_argument('--aux-q-weight', type=float, default=0.10)
 
     p.add_argument('--init-ckpt', type=Path, default=None, help='Initialize weights for fine-tuning')
@@ -270,13 +270,13 @@ def resolve_args(args: argparse.Namespace) -> argparse.Namespace:
         'polish_start_step': 0,
         'polish_crop_sizes': '',
         'resize_to': '',
-        'total_steps': 200000,
+        'total_steps': 150000,
         'batch_size': 16,
-        'micro_batch': 4,
-        'lr': 3e-4,
+        'micro_batch': 8,
+        'lr': 4e-4,
         'min_lr': 1e-6,
         'warmup_steps': 2000,
-        'mixup_prob': 0.20,
+        'mixup_prob': 0.0,
     }
     preset = PRESETS[args.preset]
     for k, fallback in defaults.items():

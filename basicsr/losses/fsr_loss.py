@@ -58,11 +58,11 @@ class FSRCompositeLoss(nn.Module):
 
     def __init__(self,
                  l1_weight: float = 1.0,
-                 log_mse_weight: float = 0.01,
-                 ssim_weight: float = 0.10,
-                 fft_weight: float = 0.08,
+                 log_mse_weight: float = 0.0,
+                 ssim_weight: float = 0.25,
+                 fft_weight: float = 0.10,
                  stage1_weight: float = 0.20,
-                 stage1_fft_weight: float = 0.04,
+                 stage1_fft_weight: float = 0.01,
                  aux_q_weight: float = 0.10):
         super().__init__()
         self.l1_weight = l1_weight
