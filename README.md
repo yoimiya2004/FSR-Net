@@ -25,6 +25,7 @@ FSR-Net/
 │   ├── models/fsrnet_model.py    
 │   └── utils/dehaze_util.py      
 ├── scripts/
+│   ├── model_soup.py
 │   └── verify_fsrnet.py          
 ├── train.py                    
 ├── inference.py                  
@@ -83,16 +84,18 @@ python train.py --preset haze4k \
 ### O-HAZE & NH-HAZE
 
 ```bash
-# O-HAZE (high-resolution outdoor pairs, evaluated at 1600x1200)
+# O-HAZE (high-resolution outdoor pairs, evaluated at 1600x1200; initialized from RESIDE-6K)
 python train.py --preset ohaze \
+  --init-ckpt /path/to/reside6k_best_ema.pth \
   --train-hazy /path/to/OHAZE/train/hazy \
   --train-gt   /path/to/OHAZE/train/GT \
   --val-hazy   /path/to/OHAZE/test/hazy \
   --val-gt     /path/to/OHAZE/test/GT \
   --out-dir    experiments/fsrnet_ohaze
 
-# NH-HAZE (non-homogeneous haze pairs)
+# NH-HAZE (non-homogeneous haze pairs, native 1600x1200; initialized from RESIDE-6K)
 python train.py --preset nhhaze \
+  --init-ckpt /path/to/reside6k_best_ema.pth \
   --train-hazy /path/to/NHHAZE/train/hazy \
   --train-gt   /path/to/NHHAZE/train/GT \
   --val-hazy   /path/to/NHHAZE/test/hazy \
@@ -101,6 +104,15 @@ python train.py --preset nhhaze \
 ```
 
 Fine-tuning from an existing checkpoint (`--init-ckpt`) or resuming (`--resume`) works identically on any paired folder with `--pair-mode auto`.
+
+### Model Soup (Zero-Overhead Weight Averaging)
+
+```bash
+python scripts/model_soup.py \
+  --ckpts experiments/fsrnet_reside6k/checkpoints/best_ema.pth experiments/fsrnet_reside6k/checkpoints/latest.pth \
+  --weights 0.8 0.2 \
+  -o experiments/fsrnet_reside6k/checkpoints/soup_best_ema.pth
+```
 
 ---
 
@@ -122,6 +134,25 @@ Optional flags:
 - `--deploy`: fold `RepConv3x3` branches for faster inference
 - `--tile-size 512`: tiled inference for ultra-high-resolution inputs
 - `--resize-to 1600,1200`: resize inputs/references before inference (e.g., O-HAZE)
+
+---
+
+## Benchmark Results
+
+Unified `FSRNet` (`6.13M` Parameters, `20.47G` MACs at `256×256`):
+
+| Dataset | Setting | RGB PSNR (dB) ↑ | RGB SSIM ↑ | Y PSNR (dB) ↑ | LPIPS ↓ |
+|---|---|---:|---:|---:|---:|
+| **Haze4K** | Single Model | 34.98 | 0.9891 | 35.21 | 0.0077 |
+| **Haze4K** | + 2× H-Flip TTA | **35.02** | **0.9892** | **35.25** | **0.0077** |
+| **RESIDE-6K** | Single Model | 32.33 | 0.9721 | 32.73 | 0.0212 |
+| **RESIDE-6K** | + 2× H-Flip TTA | **32.46** | **0.9724** | **32.86** | **0.0210** |
+| **O-HAZE** (`1600×1200`) | Single Model | 27.20 | 0.8701 | 27.91 | **0.1491** |
+| **O-HAZE** (`1600×1200`) | + 2× H-Flip TTA | **27.22** | **0.8703** | **27.93** | 0.1492 |
+| **NH-HAZE** (`1600×1200`) | Single Model | 20.61 | 0.7031 | 21.04 | 0.2907 |
+| **NH-HAZE** (`1600×1200`) | + 2× H-Flip TTA | **20.63** | **0.7036** | **21.06** | **0.2902** |
+
+*Note: On Haze4K, the single model achieves `29.81 dB` (Outdoor) and `40.15 dB` (Indoor; `40.25 dB` with TTA). On RESIDE-6K, it achieves `34.28 dB` (Outdoor) and `30.39 dB` (Indoor).*
 
 ---
 

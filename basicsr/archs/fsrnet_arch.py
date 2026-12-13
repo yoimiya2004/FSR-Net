@@ -581,5 +581,5 @@ class FSRNet(nn.Module):
         }
 
 
-if ARCH_REGISTRY is not None:
+if ARCH_REGISTRY is not None and 'FSRNet' not in getattr(ARCH_REGISTRY, '_obj_map', {}):
     ARCH_REGISTRY.register()(FSRNet)
