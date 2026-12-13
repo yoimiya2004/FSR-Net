@@ -137,24 +137,6 @@ Optional flags:
 
 ---
 
-## Benchmark Results
-
-Unified `FSRNet` (`6.13M` Parameters, `20.47G` MACs at `256×256`):
-
-| Dataset | Setting | RGB PSNR (dB) ↑ | RGB SSIM ↑ | Y PSNR (dB) ↑ | LPIPS ↓ |
-|---|---|---:|---:|---:|---:|
-| **Haze4K** | Single Model | 34.98 | 0.9891 | 35.21 | 0.0077 |
-| **Haze4K** | + 2× H-Flip TTA | **35.02** | **0.9892** | **35.25** | **0.0077** |
-| **RESIDE-6K** | Single Model | 32.33 | 0.9721 | 32.73 | 0.0212 |
-| **RESIDE-6K** | + 2× H-Flip TTA | **32.46** | **0.9724** | **32.86** | **0.0210** |
-| **O-HAZE** (`1600×1200`) | Single Model | 27.20 | 0.8701 | 27.91 | **0.1491** |
-| **O-HAZE** (`1600×1200`) | + 2× H-Flip TTA | **27.22** | **0.8703** | **27.93** | 0.1492 |
-| **NH-HAZE** (`1600×1200`) | Single Model | 20.61 | 0.7031 | 21.04 | 0.2907 |
-| **NH-HAZE** (`1600×1200`) | + 2× H-Flip TTA | **20.63** | **0.7036** | **21.06** | **0.2902** |
-
-*Note: On Haze4K, the single model achieves `29.81 dB` (Outdoor) and `40.15 dB` (Indoor; `40.25 dB` with TTA). On RESIDE-6K, it achieves `34.28 dB` (Outdoor) and `30.39 dB` (Indoor).*
-
----
 
 ## Pretrained Results & Weights
 
