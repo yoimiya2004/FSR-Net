@@ -140,7 +140,8 @@ Optional flags:
 
 ## Pretrained Results & Weights
 
-FSR-Net weights and evaluation results are available via [Baidu Netdisk: FSR-Net_Results](https://pan.baidu.com/s/1EKZZ_ZpodAxar64uG6TTJg?pwd=iw5y) (extraction code: `iw5y`).
+- **Checkpoints (`FSRNet_ckpts`)**: [Baidu Netdisk](https://pan.baidu.com/s/1bKXueEtCcvR7IBrhXoa2bQ?pwd=5cgr) (extraction code: `5cgr`)
+- **Restored Images & Evaluation Results (`FSRNet_Results`)**: [Baidu Netdisk](https://pan.baidu.com/s/1eMsyByAuhZTRbB1p4ABe2Q?pwd=9sbx) (extraction code: `9sbx`)
 
 ---
 
